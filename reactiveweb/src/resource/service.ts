@@ -5,7 +5,9 @@ import { invokeHelper } from '@ember/helper';
 import { isDevelopingApp, isTesting, macroCondition } from '@embroider/macros';
 
 import { compatOwner } from '../-private/ember-compat.ts';
+import { isStandardDecoratorContext } from '../-private/standard-decorators.ts';
 
+import type { StandardDecoratorContext } from '../-private/standard-decorators.ts';
 import type Owner from '@ember/owner';
 import type { Stage1DecoratorDescriptor } from '#types';
 
@@ -73,6 +75,13 @@ const REPLACEMENTS = new WeakMap<Owner, Map<object, object>>();
  *   @service(Planets) declare planets: Planets;
  * }
  * ```
+ *
+ * With standard decorators, the property must be an `accessor`:
+ * ```ts
+ * class Demo extends Component {
+ *   @service(Planets) accessor planets!: Planets;
+ * }
+ * ```
  */
 export function service(resource: unknown) {
   /**
@@ -91,27 +100,37 @@ export function service(resource: unknown) {
   // Deliberately separate comment so the above dev-comment doesn't make its way to
   // consumers
   // PropertyDecorator
-  return function legacyServiceDecorator(
+  return function serviceDecorator(
     _prototype: object,
-    key: string,
+    key: string | symbol | StandardDecoratorContext,
     descriptor?: Stage1DecoratorDescriptor
-  ) {
-    if (!descriptor) return;
+  ): any {
+    const isStandard = isStandardDecoratorContext(key);
 
-    assert(`@service(...) can only be used with string-keys`, typeof key === 'string');
+    if (isStandard) {
+      assert(
+        `With standard decorators, @service(...) can only be used on an accessor. For example, ` +
+          `\`@service(MyService) accessor ${String(key.name)};\``,
+        key.kind === 'accessor'
+      );
+    } else {
+      if (!descriptor) return;
 
-    assert(
-      `@service(...) may not be used with an initializer. For example, ` +
-        `\`@service(MyService) property;\``,
-      !descriptor.initializer
-    );
+      assert(`@service(...) can only be used with string-keys`, typeof key === 'string');
+
+      assert(
+        `@service(...) may not be used with an initializer. For example, ` +
+          `\`@service(MyService) property;\``,
+        !descriptor.initializer
+      );
+    }
 
     assert(
       `Expected passed resource to be a valid resource definition.`,
       typeof resource === 'function' || (typeof resource === 'object' && resource !== null)
     );
 
-    return {
+    const property = {
       get(this: object) {
         const owner = getOwner(this);
 
@@ -165,7 +184,16 @@ export function service(resource: unknown) {
 
         return getValue(cache);
       },
-    } as unknown as void /* thanks, TS. */;
+    };
+
+    if (!isStandard) return property;
+
+    return {
+      ...property,
+      set() {
+        throw new Error(`Cannot set ${String(key.name)}, because @service(...) manages its value.`);
+      },
+    };
   };
 }
 
