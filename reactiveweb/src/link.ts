@@ -2,7 +2,13 @@ import { assert } from '@ember/debug';
 import { associateDestroyableChild } from '@ember/destroyable';
 
 import { compatOwner } from './-private/ember-compat.ts';
+import { isStandardDecoratorContext } from './-private/standard-decorators.ts';
 
+import type {
+  StandardAccessorDecorator,
+  StandardAccessorTarget,
+  StandardDecoratorContext,
+} from './-private/standard-decorators.ts';
 import type { Class, Stage1Decorator, Stage1DecoratorDescriptor } from '#types';
 
 const getOwner = compatOwner.getOwner;
@@ -24,8 +30,16 @@ type NonKey<K> = K extends string ? never : K extends symbol ? never : K;
  *   @link(MyClass) myInstance;
  * }
  * ```
+ *
+ * With standard decorators, the property must be an `accessor`:
+ *
+ * ```js
+ * export default class Demo extends Component {
+ *   @link(MyClass) accessor myInstance;
+ * }
+ * ```
  */
-export function link<Instance>(child: Class<Instance>): Stage1Decorator;
+export function link<Instance>(child: Class<Instance>): Stage1Decorator & StandardAccessorDecorator;
 
 /**
  * A util to abstract away the boilerplate of linking of "things" with an owner
@@ -89,6 +103,14 @@ export function link<Child, Other>(child: Child, parent: NonKey<Other>): Child;
  * This way, whenever foo() or bar() is invoked within `MyClass`,
  * only the thing that does that invocation will become entangled with the tracked data
  * referenced within those functions.
+ *
+ * With standard decorators, the property must be an `accessor`:
+ *
+ * ```js
+ * export default class Demo extends Component {
+ *   @link accessor myInstance = new MyClass();
+ * }
+ * ```
  */
 export function link(...args: Parameters<Stage1Decorator>): void;
 
@@ -102,6 +124,10 @@ export function link(...args: any[]) {
 
   if (args.length === 1) {
     return linkDecoratorFactory(...(args as unknown as [any]));
+  }
+
+  if (isStandardDecoratorContext(args[1])) {
+    return accessorDecorator(args[0], args[1]);
   }
 
   // Because TS types assume property decorators might not have a descriptor,
@@ -124,8 +150,14 @@ function directLink(child: object, parent: object) {
 }
 
 function linkDecoratorFactory(child: Class<unknown>) {
-  return function decoratorPrep(...args: Parameters<Stage1Decorator>) {
-    return linkDecorator(...args, child);
+  return function decoratorPrep(
+    ...args: Parameters<Stage1Decorator> | Parameters<StandardAccessorDecorator>
+  ) {
+    if (isStandardDecoratorContext(args[1])) {
+      return accessorDecorator(args[0] as StandardAccessorTarget, args[1], child);
+    }
+
+    return linkDecorator(...(args as Parameters<Stage1Decorator>), child);
   };
 }
 
@@ -146,6 +178,44 @@ function linkDecorator(
     initializer || explicitChild
   );
 
+  return linkedGetter(function (this: object) {
+    // How do you narrow this to a constructor?
+    return explicitChild ? new explicitChild() : initializer.call(this);
+  }) as unknown as void /* Thanks TS. */;
+}
+
+function accessorDecorator(
+  target: StandardAccessorTarget,
+  context: StandardDecoratorContext,
+  explicitChild?: Class<unknown>
+) {
+  const name = String(context.name);
+
+  assert(
+    `With standard decorators, @link can only be used on an accessor. For example, ` +
+      `\`@link accessor ${name} = new MyClass();\` or \`@link(MyClass) accessor ${name};\``,
+    context.kind === 'accessor'
+  );
+
+  return {
+    ...linkedGetter(function (this: object) {
+      const child = explicitChild ? new explicitChild() : target.get.call(this);
+
+      assert(
+        `@link requires an initializer or be used as a decorator factory (\`@link(...))\`). For example, ` +
+          `\`@link accessor ${name} = new MyClass();\` or \`@link(MyClass) accessor ${name};\``,
+        child
+      );
+
+      return child;
+    }),
+    set() {
+      throw new Error(`Cannot set ${name}, because @link manages its value.`);
+    },
+  };
+}
+
+function linkedGetter(create: (this: object) => any) {
   const caches = new WeakMap<object, any>();
 
   return {
@@ -153,14 +223,7 @@ function linkDecorator(
       let child = caches.get(this);
 
       if (!child) {
-        if (initializer) {
-          child = initializer.call(this);
-        }
-
-        if (explicitChild) {
-          // How do you narrow this to a constructor?
-          child = new explicitChild();
-        }
+        child = create.call(this);
 
         assert(`Failed to create child instance.`, child);
 
@@ -178,5 +241,5 @@ function linkDecorator(
 
       return child;
     },
-  } as unknown as void /* Thanks TS. */;
+  };
 }
